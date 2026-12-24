@@ -6,8 +6,11 @@ import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
+from urllib.error import HTTPError, URLError
 
 import kawattara
+import okuru
 
 KOKO = Path(__file__).resolve().parent
 KINYOU = datetime(2026, 12, 25, 8, 0)
@@ -183,6 +186,86 @@ class KawattaraTest(unittest.TestCase):
         self.assertIn('1行目', self.yobu()[2])
         (self.base / 'settei.json').unlink()
         self.assertIn('settei.json がありません', self.yobu()[2])
+
+    def okuri(self, saki, kagi, kotae=None):
+        '''本当には送らず、送ろうとした中身を受け取る。'''
+        self.settei(**{'届け先': saki})
+        uketori = mock.MagicMock(side_effect=kotae)
+        with mock.patch('urllib.request.urlopen', uketori), \
+                mock.patch.dict('os.environ', kagi, clear=True):
+            kekka = self.ugokasu(tameshi=True)
+        return kekka, [c.args[0] for c in uketori.call_args_list]
+
+    def test_LINEとSlackとNotionへ決まった形で送る(self):
+        (bangou, gamen), [req] = self.okuri(
+            'LINE', {'LINE_TOKEN': 'himitsu', 'LINE_USER_ID': 'U1'})
+        self.assertEqual(bangou, 0)
+        self.assertIn('LINEに送りました', gamen)
+        self.assertEqual(req.full_url, 'https://api.line.me/v2/bot/message/push')
+        self.assertEqual(req.get_method(), 'POST')
+        self.assertEqual(req.get_header('Authorization'), 'Bearer himitsu')
+        body = json.loads(req.data)
+        self.assertEqual(body['to'], 'U1')
+        self.assertIn('【試し】', body['messages'][0]['text'])
+
+        url = 'https://hooks.slack.com/services/x'
+        _, [req] = self.okuri('Slack', {'SLACK_WEBHOOK_URL': url})
+        self.assertEqual((req.full_url, req.get_method()), (url, 'POST'))
+        self.assertIn('【試し】', json.loads(req.data)['text'])
+
+        _, [req] = self.okuri(
+            'Notion', {'NOTION_TOKEN': 'himitsu', 'NOTION_PAGE_ID': 'abc123'})
+        self.assertEqual(
+            req.full_url, 'https://api.notion.com/v1/blocks/abc123/children')
+        self.assertEqual(req.get_method(), 'PATCH')
+        [block] = json.loads(req.data)['children']
+        self.assertIn(
+            '【試し】', block['paragraph']['rich_text'][0]['text']['content'])
+
+    def test_鍵が無ければ送らずに足りない名前を伝える(self):
+        (bangou, gamen), okutta = self.okuri('LINE', {'LINE_TOKEN': 'himitsu'})
+        self.assertEqual((bangou, okutta), (1, []))
+        self.assertIn('LINE_USER_ID', gamen)
+        self.assertNotIn('himitsu', gamen)
+
+    def test_送れないときは鍵を見せずに直し方を伝える(self):
+        kagi = {'LINE_TOKEN': 'himitsu', 'LINE_USER_ID': 'U1'}
+        kotowari = HTTPError('https://api.line.me', 401, 'no', {}, io.BytesIO())
+        for kotae, kotoba in ((kotowari, '401'),
+                              (URLError('no'), 'つながりませんでした')):
+            (bangou, gamen), _ = self.okuri('LINE', kagi, kotae)
+            self.assertEqual(bangou, 1)
+            self.assertIn(kotoba, gamen)
+            kiroku = (self.base / 'kiroku' / 'ugoita.txt').read_text(
+                encoding='utf-8')
+            self.assertNotIn('himitsu', gamen + kiroku)
+
+    def test_変わった日に送れなければ次の回にもう一度送る(self):
+        self.ugokasu()
+        self.hyou('1,500円')
+        with mock.patch.object(
+                kawattara, 'okuru', side_effect=okuru.OkurenaiError('だめ')):
+            self.assertEqual(self.ugokasu()[0], 1)
+        self.assertIn('1,200 から 1,500 に変わりました', self.ugokasu()[1])
+
+    def test_ネットのページから見える数字だけを読む(self):
+        self.settei(**{'見るファイル': 'https://example.com/price'})
+        page = ('<script>スタンダードプラン 月額 9円</script>'
+                '<dl><dt>スタンダードプラン</dt>\n<dd>月額 <b>1,200</b>円</dd></dl>')
+        res = mock.MagicMock()
+        res.__enter__.return_value = res
+        res.headers.get_content_charset.return_value = 'utf-8'
+        res.read.return_value = page.encode('utf-8')
+        with mock.patch('urllib.request.urlopen', return_value=res):
+            self.assertIn('見た数字：1,200\n', self.ugokasu()[1])
+        with mock.patch('urllib.request.urlopen', side_effect=URLError('no')):
+            bangou, gamen = self.ugokasu()
+        self.assertEqual(bangou, 1)
+        self.assertIn('ページを開けませんでした', gamen)
+
+    def test_知らない届け先には選べるものを伝える(self):
+        self.settei(**{'届け先': 'FAX'})
+        self.assertIn('LINE・Slack・Notion', self.yobu()[2])
 
     def test_知らない命令には正しい書き方を返す(self):
         bangou, _, err = self.yobu('--tamesi')

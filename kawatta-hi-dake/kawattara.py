@@ -11,9 +11,13 @@ import os
 import re
 import sys
 import unicodedata
+import urllib.request
 from datetime import datetime
 from decimal import Decimal
+from html.parser import HTMLParser
 from pathlib import Path
+
+from okuru import GAMEN, SAKI, OkurenaiError, okuru
 
 YOUBI = '月火水木金土日'
 KOUMOKU = (
@@ -77,7 +81,51 @@ def yomu_settei(base):
             '月・火・水・木・金・土・日 のどれか一つにしてください。')
     settei['動いている知らせの曜日'] = youbi[0]
     settei['見たい数字の前の言葉'] = totonoeru(settei['見たい数字の前の言葉'])
+    settei['届け先'] = str(data.get('届け先', GAMEN)).strip()
+    if settei['届け先'] not in SAKI:
+        raise SetteiError(
+            'settei.json の「届け先」は、' + '・'.join(SAKI)
+            + ' のどれか一つにしてください。')
     return settei
+
+
+class PageNoMoji(HTMLParser):
+    '''ページから、目に見える文字だけを拾う。'''
+
+    KAKUSU = ('script', 'style', 'template')
+
+    def __init__(self):
+        super().__init__()
+        self.moji = []
+        self.kakure = 0
+
+    def handle_starttag(self, tag, attrs):
+        self.kakure += tag in self.KAKUSU
+
+    def handle_endtag(self, tag):
+        if tag in self.KAKUSU and self.kakure:
+            self.kakure -= 1
+
+    def handle_data(self, data):
+        if not self.kakure:
+            self.moji.append(data)
+
+
+def yomu_page(url):
+    '''ページの文字を一行につなげて返す。言葉と数字が別の行にあっても見つかる。'''
+    req = urllib.request.Request(url, headers={'User-Agent': 'kawatta-hi-dake'})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as res:
+            code = res.headers.get_content_charset() or 'utf-8'
+            text = res.read(5_000_000).decode(code, errors='replace')
+    except (OSError, ValueError, LookupError):
+        raise MirenaiError(
+            'ページを開けませんでした。',
+            'ブラウザで同じURLが開けるか確かめてください。'
+            'ログインが要るページは、この見本では見られません。') from None
+    page = PageNoMoji()
+    page.feed(text)
+    return [totonoeru(' '.join(page.moji))]
 
 
 def yomu_gyou(path):
@@ -204,7 +252,9 @@ def ugokasu(base, now, tameshi=False):
     oshirase = None
     bangou = 0
     try:
-        lines = yomu_gyou(base / Path(settei['見るファイル']).expanduser())
+        miru = settei['見るファイル']
+        lines = (yomu_page(miru) if miru.startswith('https://')
+                 else yomu_gyou(base / Path(miru).expanduser()))
         ima = sagasu(lines, kotoba)
         mae = yomu_mae(mae_path, settei)
     except MirenaiError as e:
@@ -240,8 +290,15 @@ def ugokasu(base, now, tameshi=False):
 
     toki = now.strftime('%Y-%m-%d %H:%M')
     # 先に知らせてから値を覚える。逆にすると、知らせに失敗した変化が消えてしまう。
+    okurenai = ''
     if oshirase:
         kakitasu(kiroku / 'oshirase.txt', f'{toki}\n{oshirase}\n')
+        try:
+            okuru(settei['届け先'], oshirase)
+        except OkurenaiError as e:
+            # 値を覚えずに終える。次の回に、同じ変化をもう一度送ろうとする。
+            okurenai, oboeru, bangou = str(e), False, 1
+            handan += '。でも、届け先には送れませんでした'
     if oboeru:
         nokosu_mae(mae_path, settei, ima)
     mita = '見られませんでした' if ima is None else f'{ima:,}'
@@ -250,6 +307,11 @@ def ugokasu(base, now, tameshi=False):
     gamen = f'見た数字：{mita}\n判断：{handan}'
     if oshirase:
         gamen += f'\n\n--- お知らせ ---\n{oshirase}'
+        saki = settei['届け先']
+        if okurenai:
+            gamen += f'\n\n送れませんでした。{okurenai}'
+        elif saki != GAMEN:
+            gamen += f'\n\n{saki}に送りました。スマホで届いたか見てください。'
     return bangou, gamen
 
 
